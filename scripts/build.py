@@ -20,7 +20,7 @@ import html
 import json
 import re
 import sys
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -98,9 +98,7 @@ def dles_item(src: dict, topic: str, now: datetime, edition_id: str,
     if offline_dir is not None:
         return [item("Bandle", "Guess the song, one instrument at a time.", "https://bandle.app")]
 
-    import requests
-
-    games = requests.get(DLES_LIST, headers={"User-Agent": USER_AGENT}, timeout=20).json()
+    games = get(DLES_LIST).json()
     games = sorted((g for g in games if g.get("url")), key=lambda g: g.get("id", 0))
     game = random.Random(edition_id).choice(games)
     return [item(game["name"], (game.get("description") or "").strip(), game["url"])]
@@ -169,22 +167,19 @@ def archive_item(src: dict, topic: str, now: datetime, edition_id: str,
         pool = [i for i in apply_filters(src, pool) if i.id not in seen]
         return [rng.choice(pool)] if pool else []
 
-    import requests
-
-    headers = {"User-Agent": USER_AGENT}
     pool: list[Item] = []
     if "feed" in src:
         page = rng.randint(1, src.get("pages", 1))
-        for attempt in (page, 1):
+        for attempt in dict.fromkeys((page, 1)):
             url = src["feed"] if attempt == 1 else f"{src['feed']}{'&' if '?' in src['feed'] else '?'}paged={attempt}"
-            resp = requests.get(url, headers=headers, timeout=20)
-            if resp.status_code == 200:
-                pool = parse({**src, "type": "rss"}, topic, resp.content)
-                if pool:
-                    break
+            try:
+                pool = parse({**src, "type": "rss"}, topic, get(url).content)
+            except Exception:
+                pool = []   # a broken or missing page: fall back to page 1
+            if pool:
+                break
     else:
-        resp = requests.get(src["sitemap"], headers=headers, timeout=30)
-        resp.raise_for_status()
+        resp = get(src["sitemap"], timeout=30)
         for block in re.findall(r"<url>(.*?)</url>", resp.text, re.S):
             loc = re.search(r"<loc>\s*(.*?)\s*</loc>", block)
             if not loc or "/post/" not in loc.group(1):
@@ -218,11 +213,25 @@ def fetch(src: dict, offline_dir: Path | None) -> bytes:
         if not path.exists():
             raise FileNotFoundError(f"no fixture {path.name}")
         return path.read_bytes()
+    return get(feed_url(src)).content
+
+
+def get(url: str, headers: dict | None = None, timeout: int = 20):
+    """GET with one polite retry when a site says "too many requests" (429).
+
+    No custom Accept header: some sites (PokéCommunity, Stronger by Science)
+    answered one with 415 Unsupported Media Type."""
+    import time
     import requests  # imported here so offline runs and tests don't need network libs
 
-    resp = requests.get(feed_url(src), headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8"}, timeout=20)
+    headers = headers or {"User-Agent": USER_AGENT}
+    resp = requests.get(url, headers=headers, timeout=timeout)
+    if resp.status_code == 429:
+        wait = resp.headers.get("Retry-After", "")
+        time.sleep(min(int(wait), 30) if wait.isdigit() else 15)
+        resp = requests.get(url, headers=headers, timeout=timeout)
     resp.raise_for_status()
-    return resp.content
+    return resp
 
 
 TAG_RE = re.compile(r"<[^>]+>")

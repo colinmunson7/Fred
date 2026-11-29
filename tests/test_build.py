@@ -185,3 +185,42 @@ def test_backup_run_skips_an_edition_already_built(edition):
     assert build.build(ROOT / "sources.yaml", out, history, fixtures, skip_if_built=True) is None
     later = datetime.now(timezone.utc) + timedelta(hours=12)
     assert build.build(ROOT / "sources.yaml", out, history, fixtures, now=later, skip_if_built=True) is not None
+
+
+class FakeResp:
+    def __init__(self, status, content=b"", headers=None):
+        self.status_code, self.content, self.headers = status, content, headers or {}
+        self.text = content.decode() if isinstance(content, bytes) else content
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"{self.status_code} error")
+
+    def json(self):
+        import json
+        return json.loads(self.text)
+
+
+def test_retries_once_after_too_many_requests(monkeypatch):
+    import requests
+    calls = []
+    def fake_get(url, headers=None, timeout=None):
+        calls.append(headers)
+        return FakeResp(429, headers={"Retry-After": "0"}) if len(calls) == 1 else FakeResp(200, b"ok")
+    monkeypatch.setattr(requests, "get", fake_get)
+    assert build.get("https://example.com/feed").content == b"ok"
+    assert len(calls) == 2
+    assert "Accept" not in calls[0]          # the header some sites answered with 415
+
+
+def test_archive_falls_back_to_page_one_when_a_page_is_broken(monkeypatch, tmp_path):
+    import requests
+    fixtures = tmp_path / "fx"
+    make_fixtures.main(fixtures)
+    good = (fixtures / "utility-dive.xml").read_bytes()
+    def fake_get(url, headers=None, timeout=None):
+        return FakeResp(200, b"<rss><channel><item><title>broken") if "paged=" in url else FakeResp(200, good)
+    monkeypatch.setattr(requests, "get", fake_get)
+    src = {"name": "Get Rich Slowly", "type": "archive", "feed": "https://x/save/feed/", "pages": 12}
+    picked = build.archive_item(src, "money", datetime.now(timezone.utc), "2026-11-28-morning", None, set())
+    assert len(picked) == 1 and picked[0].kind == "archive"
